@@ -1,20 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
-- BestDisplay remembers the main display and arrangement for each set of physical displays and restores them at launch, on connection and after wake, even when a display reports a different serial number.
-
-- A wizard sets the monitor's HDR brightness with a shadow pattern and shows the HDR headroom macOS gives the monitor. Monitor contrast and color gains are locked while HDR is on.
-- BestDisplay restores each display's saved HDR setting at launch, on connection and after wake, even if the display reports a different serial number.
-- Saved display settings follow a monitor when its reported serial number changes and it is the only connected monitor of that model.
-- External monitors that don't report their panel size get a size inferred from the refresh rates of their 1× modes. You can also pick the size by hand on the Scale tab.
-- A remembered mode is also saved in macOS. macOS applies it when the display connects, even when BestDisplay isn't running, until macOS gives the display a new system identifier.
-- Remembered modes, profiles, layout protection and the brightness group now survive reconnecting monitors that report a serial number. Old entries move over automatically. A remembered mode whose UUID changed can be recovered from the connection history.
-- After launch, connection and wake, BestDisplay keeps checking saved modes and the automatic profile for 10 more seconds. History records a repeated change only when BestDisplay corrected it. A manual change ends the check.
-- Restore waits for a running preview to finish. It handles displays that are ready even if macOS hasn't yet reported modes for the others. Configuration protection checks again after its pause.
-- Software reconnect waits for the display without enumerating every mode, and it blocks other configuration changes until it finishes. BestDisplay's own virtual display no longer triggers the automatic profile when it connects or disconnects.
-- Confirming a layout checks the requested coordinates and the chosen main display. When a display has no name, history uses its last known name or its display ID.
-- Monitors that share a hardware identifier are told apart by UUID while both are connected.
+- Redesigned the panel as a translucent macOS Control Center popover with capsule sliders, display pills at the top, a 2×2 tile grid (Scale, Color and HDR, Arrangement, Profiles), a live Sound card, and drill-down subviews with `Esc` navigation.
+- Added drag-to-arrange on the layout map so secondary displays snap to the left, right, top, or bottom edge of the main display with a 20-second rollback preview.
+- Unified persisted per-display settings and identity migration into `StoredDisplaySettings`. Manual panel size overrides now follow UUID and serial number changes, and CLI commands read stored settings directly.
+- Fixed stale Controls data after sleep, wake, display disconnects, and reopening the panel.
+- Added **Забыть HDR** (Forget HDR) to clear a saved HDR state, instant release-commit for the system volume slider, and case-insensitive `X`/`Х` resolution search.
+- Moved DDC/CI I2C reads and writes onto a dedicated serial `DispatchQueue` instead of blocking Swift's cooperative thread pool.
+- Removed the 3-second settle wait in the HDR brightness wizard when HDR is already active, and added a 10-second timeout when quitting during HDR tuning.
+- Upgraded Picture in Picture to 60 fps with a live **Курсор** (Cursor) toggle.
+- Added `--brightness [1..100] [--display "Name"]` and `--version` CLI flags, and fixed a double period in `--report`.
+- Remembered main display and arrangement per set of physical displays, HDR brightness wizard with contrast lock while HDR is on, persisted HDR preference, serial-number migration, inferred panel size, permanent macOS mode save, and 10-second post-connection verification.
+- Verified live on Apple M4 with macOS 27.2.1 (HP 27f over DDC/CI and built-in Retina display): unit tests, release DMG build, `/Applications/BestDisplay.app` installation, CLI `--report`/`--brightness`/`--version`, and GUI inspection across all views.
 
 ## 0.5.1
 

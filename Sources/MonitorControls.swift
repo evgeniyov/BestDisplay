@@ -194,69 +194,96 @@ private struct DDCLink {
 }
 
 actor MonitorControls {
-    func brightness(of target: MonitorTarget) -> ControlValue? {
-        guard target.stillOnline else { return nil }
-        return SystemBrightness.value(target.id) ?? DDCLink.find(for: target)?.get(.brightness)
+    private let ddcQueue = DispatchQueue(label: "com.evgeniyov.bestdisplay.ddc", qos: .userInitiated)
+
+    private func runDDC<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            ddcQueue.async { continuation.resume(returning: work()) }
+        }
     }
 
-    func ddcBrightness(of target: MonitorTarget) -> ControlValue? {
-        guard target.stillOnline else { return nil }
-        return DDCLink.find(for: target)?.get(.brightness)
-    }
-
-    func scan(_ target: MonitorTarget) -> [MonitorControl: ControlValue] {
-        guard target.stillOnline else { return [:] }
-        var values: [MonitorControl: ControlValue] = [:]
-        if let brightness = SystemBrightness.value(target.id) { values[.brightness] = brightness }
-        if let link = DDCLink.find(for: target) {
-            for control in MonitorControl.allCases where values[control] == nil {
-                values[control] = link.get(control)
+    private func runDDCThrowing<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            ddcQueue.async {
+                do { continuation.resume(returning: try work()) }
+                catch { continuation.resume(throwing: error) }
             }
         }
-        return values
+    }
+
+    func brightness(of target: MonitorTarget) async -> ControlValue? {
+        await runDDC {
+            guard target.stillOnline else { return nil }
+            return SystemBrightness.value(target.id) ?? DDCLink.find(for: target)?.get(.brightness)
+        }
+    }
+
+    func ddcBrightness(of target: MonitorTarget) async -> ControlValue? {
+        await runDDC {
+            guard target.stillOnline else { return nil }
+            return DDCLink.find(for: target)?.get(.brightness)
+        }
+    }
+
+    func scan(_ target: MonitorTarget) async -> [MonitorControl: ControlValue] {
+        await runDDC {
+            guard target.stillOnline else { return [:] }
+            var values: [MonitorControl: ControlValue] = [:]
+            if let brightness = SystemBrightness.value(target.id) { values[.brightness] = brightness }
+            if let link = DDCLink.find(for: target) {
+                for control in MonitorControl.allCases where values[control] == nil {
+                    values[control] = link.get(control)
+                }
+            }
+            return values
+        }
     }
 
     func set(_ value: Double, for control: MonitorControl, current: ControlValue, target: MonitorTarget,
-             requiresHDR: Bool = false) throws -> ControlValue {
-        guard value.isFinite, target.stillOnline else { throw DisplayFailure("Дисплей отключён.") }
-        if requiresHDR, !DisplayHDRMode.isEnabled(on: target.id) {
-            throw DisplayFailure("Режим HDR выключился во время настройки.")
+             requiresHDR: Bool = false) async throws -> ControlValue {
+        try await runDDCThrowing {
+            guard value.isFinite, target.stillOnline else { throw DisplayFailure("Дисплей отключён.") }
+            if requiresHDR, !DisplayHDRMode.isEnabled(on: target.id) {
+                throw DisplayFailure("Режим HDR выключился во время настройки.")
+            }
+            if control.locksInHDR, DisplayHDRMode.isEnabled(on: target.id) {
+                throw DisplayFailure("Выключи HDR, чтобы изменить контраст и цвет монитора.")
+            }
+            let value = min(1, max(control == .brightness ? 0.01 : 0, value))
+            if current.system, control == .brightness,
+               SystemBrightness.write?(target.id, Float(value)) == 0 {
+                return SystemBrightness.value(target.id) ?? ControlValue(value: value, maximum: current.maximum, system: true)
+            }
+            let raw = UInt16((Double(current.maximum) * value).rounded())
+            let displayValue = control == .brightness ? max(1, raw) : raw
+            if !current.system, let result = Self.setDDC(displayValue, for: control, target: target) { return result }
+            throw DisplayFailure("Монитор не подтвердил изменение. Нажми «Прочитать настройки», чтобы узнать текущее значение.")
         }
-        if control.locksInHDR, DisplayHDRMode.isEnabled(on: target.id) {
-            throw DisplayFailure("Выключи HDR, чтобы изменить контраст и цвет монитора.")
-        }
-        let value = min(1, max(control == .brightness ? 0.01 : 0, value))
-        if current.system, control == .brightness,
-           SystemBrightness.write?(target.id, Float(value)) == 0 {
-            return SystemBrightness.value(target.id) ?? ControlValue(value: value, maximum: current.maximum, system: true)
-        }
-        let raw = UInt16((Double(current.maximum) * value).rounded())
-        let displayValue = control == .brightness ? max(1, raw) : raw
-        if !current.system, let result = setDDC(displayValue, for: control, target: target) { return result }
-        throw DisplayFailure("Монитор не подтвердил изменение. Нажми «Прочитать настройки», чтобы узнать текущее значение.")
     }
 
-    func restoreHDRBrightness(_ original: ControlValue, target: MonitorTarget) throws {
-        guard target.stillOnline, DisplayHDRMode.isEnabled(on: target.id) else {
-            throw DisplayFailure("Не удалось восстановить яркость HDR.")
-        }
-        let restored: ControlValue?
-        if original.system {
-            guard SystemBrightness.write?(target.id, Float(original.value)) == 0 else {
+    func restoreHDRBrightness(_ original: ControlValue, target: MonitorTarget) async throws {
+        try await runDDCThrowing {
+            guard target.stillOnline, DisplayHDRMode.isEnabled(on: target.id) else {
                 throw DisplayFailure("Не удалось восстановить яркость HDR.")
             }
-            restored = SystemBrightness.value(target.id)
-        } else {
-            let raw = UInt16((original.value * Double(original.maximum)).rounded())
-            restored = setDDC(raw, for: .brightness, target: target)
-        }
-        guard let restored, restored.maximum == original.maximum,
-              abs(restored.value - original.value) < 0.000_001 else {
-            throw DisplayFailure("Монитор не подтвердил восстановление яркости HDR.")
+            let restored: ControlValue?
+            if original.system {
+                guard SystemBrightness.write?(target.id, Float(original.value)) == 0 else {
+                    throw DisplayFailure("Не удалось восстановить яркость HDR.")
+                }
+                restored = SystemBrightness.value(target.id)
+            } else {
+                let raw = UInt16((original.value * Double(original.maximum)).rounded())
+                restored = Self.setDDC(raw, for: .brightness, target: target)
+            }
+            guard let restored, restored.maximum == original.maximum,
+                  abs(restored.value - original.value) < 0.000_001 else {
+                throw DisplayFailure("Монитор не подтвердил восстановление яркости HDR.")
+            }
         }
     }
 
-    private func setDDC(_ value: UInt16, for control: MonitorControl, target: MonitorTarget) -> ControlValue? {
+    private static func setDDC(_ value: UInt16, for control: MonitorControl, target: MonitorTarget) -> ControlValue? {
         if let link = DDCLink.find(for: target), link.set(control, value) {
             usleep(50_000)
             return link.get(control)
@@ -266,30 +293,34 @@ actor MonitorControls {
 }
 
 extension MonitorControls {
-    func hardwareOptions(for target: MonitorTarget) -> HardwareOptions? {
-        guard target.stillOnline, let link = DDCLink.find(for: target),
-              let capabilities = link.capabilities() else { return nil }
-        let input = link.readFeature(HardwareOptions.Feature.input.rawValue)?.value
-        let power = link.readFeature(HardwareOptions.Feature.power.rawValue)?.value
-        let inputChoices = input == nil ? [] : HardwareOptions.codes(.input, in: capabilities).map {
-            HardwareOptions.Choice(id: $0, name: HardwareOptions.inputLabel($0))
-        }
-        let powerChoices: [HardwareOptions.Choice] = power == nil ? [] : HardwareOptions.codes(.power, in: capabilities).compactMap { value in
-            switch value {
-            case 1: HardwareOptions.Choice(id: value, name: "Включить")
-            case 2: HardwareOptions.Choice(id: value, name: "Режим ожидания")
-            default: nil
+    func hardwareOptions(for target: MonitorTarget) async -> HardwareOptions? {
+        await runDDC {
+            guard target.stillOnline, let link = DDCLink.find(for: target),
+                  let capabilities = link.capabilities() else { return nil }
+            let input = link.readFeature(HardwareOptions.Feature.input.rawValue)?.value
+            let power = link.readFeature(HardwareOptions.Feature.power.rawValue)?.value
+            let inputChoices = input == nil ? [] : HardwareOptions.codes(.input, in: capabilities).map {
+                HardwareOptions.Choice(id: $0, name: HardwareOptions.inputLabel($0))
             }
+            let powerChoices: [HardwareOptions.Choice] = power == nil ? [] : HardwareOptions.codes(.power, in: capabilities).compactMap { value in
+                switch value {
+                case 1: HardwareOptions.Choice(id: value, name: "Включить")
+                case 2: HardwareOptions.Choice(id: value, name: "Режим ожидания")
+                default: nil
+                }
+            }
+            return HardwareOptions(inputs: inputChoices, powerModes: powerChoices, currentInput: input, currentPower: power)
         }
-        return HardwareOptions(inputs: inputChoices, powerModes: powerChoices, currentInput: input, currentPower: power)
     }
 
     func setHardwareOption(
         _ value: UInt16, for feature: HardwareOptions.Feature, options: HardwareOptions, target: MonitorTarget
-    ) throws {
-        guard target.stillOnline, options.supports(value, for: feature), let link = DDCLink.find(for: target),
-              link.setFeature(feature.rawValue, value) else {
-            throw DisplayFailure("Монитор не принял команду DDC.")
+    ) async throws {
+        try await runDDCThrowing {
+            guard target.stillOnline, options.supports(value, for: feature), let link = DDCLink.find(for: target),
+                  link.setFeature(feature.rawValue, value) else {
+                throw DisplayFailure("Монитор не принял команду DDC.")
+            }
         }
     }
 }

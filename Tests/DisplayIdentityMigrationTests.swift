@@ -12,8 +12,8 @@ func displayIdentityMigrationTests() {
     let hidpi = ModeKey(desktop: desktop, rendering: Dimensions(width: 5120, height: 2880), millihertz: 60000)
     let native = ModeKey(desktop: desktop, rendering: desktop, millihertz: 60000)
     let unavailable = ModeKey(desktop: desktop, rendering: desktop, millihertz: 75000)
-    let philips = DisplayIdentityMigration.OnlineDisplay(identity: hardware, legacyUUID: legacy,
-                                                        name: name, modes: [hidpi, native])
+    let philips = StoredDisplaySettings.OnlineDisplay(identity: hardware, legacyUUID: legacy,
+                                                      name: name, modes: [hidpi, native])
 
     let color = DisplayColor(customProfile: URL(fileURLWithPath: "/tmp/profile.icc"))
     let saved = DisplayProfile.Screen(id: legacy, name: name, mode: hidpi,
@@ -22,12 +22,18 @@ func displayIdentityMigrationTests() {
                                  protectsConfiguration: true, screens: [saved])
     let topology = DisplayTopology(identities: [legacy, other], orientations: [legacy: .right, other: .left],
                                    mirrors: [legacy: other])
-    let stored = DisplayIdentityMigration(remembered: [legacy: hidpi, other: native],
-                                          rememberedHDR: [legacy: false, other: true], profiles: [profile],
-                                          topologies: [topology], brightnessGroup: [legacy, other])
+    let panelSize = Dimensions(width: 2560, height: 1440)
+    let otherPanel = Dimensions(width: 1920, height: 1080)
+    let stored = StoredDisplaySettings(remembered: [legacy: hidpi, other: native],
+                                       rememberedHDR: [legacy: false, other: true],
+                                       panelOverrides: [legacy: panelSize, other: otherPanel],
+                                       profiles: [profile],
+                                       topologies: [topology], brightnessGroup: [legacy, other])
     let migrated = stored.migrated(online: [philips], history: [])
     check(migrated.remembered == [hardware: hidpi, other: native], "moves remembered UUID")
     check(migrated.rememberedHDR == [hardware: false, other: true], "moves HDR off from UUID to hardware identity")
+    check(migrated.panelOverrides == [hardware: panelSize, other: otherPanel],
+          "moves panel size override from UUID to hardware identity")
     var expectedProfile = profile
     expectedProfile.screens = [DisplayProfile.Screen(id: hardware, name: saved.name, mode: saved.mode,
                                                      origin: saved.origin, isMain: saved.isMain, color: saved.color)]
@@ -45,6 +51,10 @@ func displayIdentityMigrationTests() {
     existing.rememberedHDR[hardware] = true
     check(existing.migrated(online: [philips], history: []).rememberedHDR == [hardware: true, other: true],
           "existing hardware HDR preference wins an exact UUID conflict")
+    let customPanel = Dimensions(width: 3840, height: 2160)
+    existing.panelOverrides[hardware] = customPanel
+    check(existing.migrated(online: [philips], history: []).panelOverrides == [hardware: customPanel, other: otherPanel],
+          "existing hardware panel size override wins an exact UUID conflict")
 
     var duplicateTopologies = stored
     let unrelated = DisplayTopology(identities: [other], orientations: [other: .left], mirrors: [:])
@@ -60,15 +70,15 @@ func displayIdentityMigrationTests() {
                             ])
     }
 
-    let orphaned = DisplayIdentityMigration(remembered: [older: native, newer: hidpi, unsupported: unavailable,
-                                                         other: native, "session-4": native],
-                                            profiles: [], topologies: [], brightnessGroup: [])
+    let orphaned = StoredDisplaySettings(remembered: [older: native, newer: hidpi, unsupported: unavailable,
+                                                      other: native, "session-4": native],
+                                         profiles: [], topologies: [], brightnessGroup: [])
     let history = [event(older, at: 1), event(newer, at: 2), event(unsupported, at: 3), event("session-4", at: 4)]
-    let noModes = DisplayIdentityMigration.OnlineDisplay(identity: hardware, legacyUUID: legacy,
-                                                         name: name, modes: [])
+    let noModes = StoredDisplaySettings.OnlineDisplay(identity: hardware, legacyUUID: legacy,
+                                                      name: name, modes: [])
     for unknownName in [nil, "", "  ", "Дисплей 42"] {
-        let unnamed = DisplayIdentityMigration.OnlineDisplay(identity: hardware, legacyUUID: legacy,
-                                                             name: unknownName, modes: [hidpi])
+        let unnamed = StoredDisplaySettings.OnlineDisplay(identity: hardware, legacyUUID: legacy,
+                                                          name: unknownName, modes: [hidpi])
         check(stored.migrated(online: [unnamed], history: history) == stored,
               "An unknown name defers all migration")
     }
@@ -90,8 +100,8 @@ func displayIdentityMigrationTests() {
     forgotten.remembered[hardware] = nil
     check(forgotten.migrated(online: [philips], history: []) == forgotten,
           "Forgetting the hardware preference cannot resurrect a discarded exact UUID entry")
-    let returned = DisplayIdentityMigration.OnlineDisplay(identity: hardware, legacyUUID: newer,
-                                                          name: name, modes: [hidpi, native])
+    let returned = StoredDisplaySettings.OnlineDisplay(identity: hardware, legacyUUID: newer,
+                                                       name: name, modes: [hidpi, native])
     check(firstSighting.migrated(online: [returned], history: history) == firstSighting,
           "An already migrated display never rewrites settings for its current UUID")
 
@@ -133,8 +143,8 @@ func displayIdentityMigrationTests() {
             && migratedProfileOnlyHistory.brightnessGroup == afterReconnect.brightnessGroup,
           "The current UUID keeps its mode and history UUIDs migrate even without remembered entries")
     afterReconnect.remembered[hardware] = nil
-    let returnedWithOldUUID = DisplayIdentityMigration.OnlineDisplay(identity: hardware, legacyUUID: older,
-                                                                     name: name, modes: [hidpi, native])
+    let returnedWithOldUUID = StoredDisplaySettings.OnlineDisplay(identity: hardware, legacyUUID: older,
+                                                                  name: name, modes: [hidpi, native])
     check(afterReconnect.migrated(online: [returnedWithOldUUID], history: history) == afterReconnect,
           "A forgotten mode stays forgotten when the display returns with its old UUID")
     let historyWithUnknownNames = history + [
@@ -144,14 +154,14 @@ func displayIdentityMigrationTests() {
     check(orphaned.migrated(online: [philips], history: historyWithUnknownNames) == adopted,
           "Unknown history names neither block adoption nor change the ranking of known sightings")
 
-    let sameName = DisplayIdentityMigration.OnlineDisplay(identity: other, legacyUUID: other,
-                                                          name: name, modes: [hidpi])
+    let sameName = StoredDisplaySettings.OnlineDisplay(identity: other, legacyUUID: other,
+                                                       name: name, modes: [hidpi])
     check(orphaned.migrated(online: [philips, sameName], history: history) == firstSighting,
           "same-name online displays prevent adoption")
     check(orphaned.migrated(online: [sameName], history: history) == orphaned,
           "UUID-only display keeps its existing behavior")
-    let unreadable = DisplayIdentityMigration.OnlineDisplay(identity: other, legacyUUID: other,
-                                                            name: nil, modes: [])
+    let unreadable = StoredDisplaySettings.OnlineDisplay(identity: other, legacyUUID: other,
+                                                         name: nil, modes: [])
     check(orphaned.migrated(online: [philips, unreadable], history: history) == adopted,
           "An unreadable name does not count toward a duplicate name")
     check(orphaned.migrated(online: [philips], history: [event(unsupported, at: 3)]) == orphaned,
@@ -168,20 +178,20 @@ func displayIdentityMigrationTests() {
     savedAfterSighting.remembered[hardware] = nil
     check(savedAfterSighting.migrated(online: [philips], history: history) == savedAfterSighting,
           "Forgetting a mode after migration leaves no historical preference to adopt")
-    let onlineLegacy = DisplayIdentityMigration.OnlineDisplay(identity: newer, legacyUUID: newer,
-                                                              name: "Other", modes: [hidpi])
+    let onlineLegacy = StoredDisplaySettings.OnlineDisplay(identity: newer, legacyUUID: newer,
+                                                           name: "Other", modes: [hidpi])
     check(orphaned.migrated(online: [philips, onlineLegacy], history: [event(newer, at: 2)]) == firstSighting,
           "an online UUID cannot be adopted as an orphan")
-    let sameFingerprint = DisplayIdentityMigration.OnlineDisplay(identity: hardware, legacyUUID: other,
-                                                                  name: "Other", modes: [hidpi])
+    let sameFingerprint = StoredDisplaySettings.OnlineDisplay(identity: hardware, legacyUUID: other,
+                                                              name: "Other", modes: [hidpi])
     check(stored.migrated(online: [philips, sameFingerprint], history: history) == stored,
           "colliding hardware fingerprints prevent rewrites")
     check(stored.migrated(online: [], history: history) == stored, "offline settings stay intact")
 
-    let historyOnly = DisplayIdentityMigration(remembered: [older: hidpi], profiles: [], topologies: [],
-                                               brightnessGroup: [])
-    let partialCatalog = DisplayIdentityMigration.OnlineDisplay(identity: hardware, legacyUUID: legacy,
-                                                                name: name, modes: [native])
+    let historyOnly = StoredDisplaySettings(remembered: [older: hidpi], profiles: [], topologies: [],
+                                            brightnessGroup: [])
+    let partialCatalog = StoredDisplaySettings.OnlineDisplay(identity: hardware, legacyUUID: legacy,
+                                                             name: name, modes: [native])
     check(historyOnly.migrated(online: [partialCatalog], history: [event(older, at: 1)]) == historyOnly,
           "a remembered mode missing from the first catalog waits for a later one")
     check(historyOnly.migrated(online: [philips], history: [event(older, at: 1)]).remembered == [hardware: hidpi],
@@ -189,14 +199,14 @@ func displayIdentityMigrationTests() {
 
     let changedSerial = "hw-16652-49780-3467276838"
     let spareSerial = "hw-16652-49780-123"
-    let afterWake = DisplayIdentityMigration.OnlineDisplay(identity: changedSerial, legacyUUID: newer,
-                                                           name: name, modes: [])
+    let afterWake = StoredDisplaySettings.OnlineDisplay(identity: changedSerial, legacyUUID: newer,
+                                                        name: name, modes: [])
     let offset = CGPoint(x: -1440, y: 100)
     let olderLayout = DisplayLayout(main: older, origins: [older: .zero, other: offset])!
     let latestLayout = DisplayLayout(main: legacy, origins: [legacy: .zero, other: offset])!
     let otherLayout = DisplayLayout(main: other, origins: [other: .zero, legacy: offset])!
-    let layoutsOnly = DisplayIdentityMigration(remembered: [:], profiles: [], topologies: [],
-                                               layouts: [olderLayout, otherLayout, latestLayout], brightnessGroup: [])
+    let layoutsOnly = StoredDisplaySettings(remembered: [:], profiles: [], topologies: [],
+                                            layouts: [olderLayout, otherLayout, latestLayout], brightnessGroup: [])
     let layoutsAfterUUID = layoutsOnly.migrated(online: [philips], history: [event(older, at: 1)])
     check(layoutsAfterUUID.layouts == [DisplayLayout(main: hardware, origins: [hardware: .zero, other: offset])!],
           "UUID migration rewrites layout key, main and origins and keeps the newest layout")
@@ -217,6 +227,7 @@ func displayIdentityMigrationTests() {
                                                     origin: saved.origin, isMain: saved.isMain, color: saved.color)]
     check(afterSerialChange.remembered == [changedSerial: hidpi, other: native]
             && afterSerialChange.rememberedHDR == [changedSerial: false, other: true]
+            && afterSerialChange.panelOverrides == [changedSerial: panelSize, other: otherPanel]
             && afterSerialChange.profiles == [rekeyedProfile]
             && afterSerialChange.topologies == [
                 DisplayTopology(identities: [other, changedSerial],
@@ -229,14 +240,14 @@ func displayIdentityMigrationTests() {
     var mixedIdentities = beforeWake
     mixedIdentities.migratedHardwareIDs.remove(changedSerial)
     mixedIdentities.remembered[unsupported] = unavailable
-    let readyAfterWake = DisplayIdentityMigration.OnlineDisplay(identity: changedSerial, legacyUUID: newer,
-                                                                name: name, modes: [hidpi])
+    let readyAfterWake = StoredDisplaySettings.OnlineDisplay(identity: changedSerial, legacyUUID: newer,
+                                                             name: name, modes: [hidpi])
     let mixedHistory = [event(unsupported, at: 1)]
     check(mixedIdentities.migrated(online: [readyAfterWake], history: mixedHistory) == afterSerialChange,
           "serial and UUID migration finish in one pass when a remembered serial and legacy UUID coexist")
 
-    let secondPhilips = DisplayIdentityMigration.OnlineDisplay(identity: spareSerial, legacyUUID: nil,
-                                                               name: name, modes: [])
+    let secondPhilips = StoredDisplaySettings.OnlineDisplay(identity: spareSerial, legacyUUID: nil,
+                                                            name: name, modes: [])
     check(beforeWake.migrated(online: [afterWake, secondPhilips], history: [event(hardware, at: 1)]) == beforeWake,
           "two online displays of the same product prevent serial migration")
     var savedUnderNewSerial = beforeWake
@@ -270,9 +281,29 @@ func displayIdentityMigrationTests() {
     forgottenBeforeWake.topologies = []
     forgottenBeforeWake.brightnessGroup = []
     let hdrOnly = forgottenBeforeWake.migrated(online: [afterWake], history: [])
-    check(hdrOnly.rememberedHDR == [changedSerial: false, other: true] && hdrOnly.remembered == [other: native],
-          "a saved HDR preference alone follows the new serial without restoring a forgotten mode")
+    check(hdrOnly.rememberedHDR == [changedSerial: false, other: true]
+            && hdrOnly.panelOverrides == [changedSerial: panelSize, other: otherPanel]
+            && hdrOnly.remembered == [other: native],
+          "saved HDR and panel overrides follow the new serial without restoring a forgotten mode")
     forgottenBeforeWake.rememberedHDR = [:]
+    let panelOnly = forgottenBeforeWake.migrated(online: [afterWake], history: [])
+    check(panelOnly.panelOverrides == [changedSerial: panelSize, other: otherPanel],
+          "a panel size override alone follows the changed serial")
+    forgottenBeforeWake.panelOverrides = [:]
     check(forgottenBeforeWake.migrated(online: [afterWake], history: [event(hardware, at: 1)]) == forgottenBeforeWake,
           "a history row alone cannot resurrect a forgotten serial")
+
+    let suiteName = "BestDisplayTests-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    var persisted = afterSerialChange
+    persisted.layouts = [DisplayLayout(main: changedSerial, origins: [changedSerial: .zero, other: offset])!]
+    persisted.save(to: defaults)
+    check(StoredDisplaySettings.load(from: defaults) == persisted,
+          "StoredDisplaySettings round-trips every setting through UserDefaults")
+    var updated = persisted
+    updated.panelOverrides[changedSerial] = customPanel
+    updated.save(to: defaults, replacing: persisted)
+    check(StoredDisplaySettings.load(from: defaults) == updated,
+          "Differential save writes changed fields and preserves unchanged fields")
 }

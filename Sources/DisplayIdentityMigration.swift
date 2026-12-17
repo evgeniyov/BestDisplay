@@ -1,6 +1,6 @@
 import Foundation
 
-struct DisplayIdentityMigration: Equatable {
+struct StoredDisplaySettings: Equatable {
     struct OnlineDisplay {
         let identity: String
         let legacyUUID: String?
@@ -8,13 +8,76 @@ struct DisplayIdentityMigration: Equatable {
         let modes: Set<ModeKey>
     }
 
-    var remembered: [String: ModeKey]
+    private enum Key {
+        static let remembered = "preferredDisplayModes"
+        static let rememberedHDR = "preferredDisplayHDR"
+        static let panelOverrides = "displayPanelSizeOverrides"
+        static let profiles = "displayProfiles"
+        static let topologies = "protectedDisplayTopologies"
+        static let layouts = "rememberedDisplayLayouts"
+        static let brightnessGroup = "brightnessGroup"
+        static let migratedHardwareIDs = "migratedDisplayHardwareIdentities"
+    }
+
+    var remembered: [String: ModeKey] = [:]
     var rememberedHDR: [String: Bool] = [:]
-    var profiles: [DisplayProfile]
-    var topologies: [DisplayTopology]
+    var panelOverrides: [String: Dimensions] = [:]
+    var profiles: [DisplayProfile] = []
+    var topologies: [DisplayTopology] = []
     var layouts: [DisplayLayout] = []
-    var brightnessGroup: Set<String>
+    var brightnessGroup: Set<String> = []
     var migratedHardwareIDs: Set<String> = []
+
+    static func load(from storage: UserDefaults = .standard) -> Self {
+        func decode<Value: Decodable>(_ type: Value.Type, for key: String, default fallback: Value) -> Value {
+            guard let data = storage.data(forKey: key) else { return fallback }
+            return (try? JSONDecoder().decode(type, from: data)) ?? fallback
+        }
+        return Self(
+            remembered: decode([String: ModeKey].self, for: Key.remembered, default: [:]),
+            rememberedHDR: decode([String: Bool].self, for: Key.rememberedHDR, default: [:]),
+            panelOverrides: decode([String: Dimensions].self, for: Key.panelOverrides, default: [:]),
+            profiles: decode([DisplayProfile].self, for: Key.profiles, default: []),
+            topologies: decode([DisplayTopology].self, for: Key.topologies, default: []),
+            layouts: decode([DisplayLayout].self, for: Key.layouts, default: []),
+            brightnessGroup: Set(storage.stringArray(forKey: Key.brightnessGroup) ?? []),
+            migratedHardwareIDs: Set(storage.stringArray(forKey: Key.migratedHardwareIDs) ?? [])
+        )
+    }
+
+    func save(to storage: UserDefaults, replacing previous: Self? = nil) {
+        func writeJSON<Value: Encodable & Equatable>(_ value: Value, previous old: Value?, for key: String) {
+            guard old != value, let data = try? JSONEncoder().encode(value) else { return }
+            storage.set(data, forKey: key)
+        }
+        func writeSet(_ value: Set<String>, previous old: Set<String>?, for key: String) {
+            guard old != value else { return }
+            storage.set(value.sorted(), forKey: key)
+        }
+        writeJSON(remembered, previous: previous?.remembered, for: Key.remembered)
+        writeJSON(rememberedHDR, previous: previous?.rememberedHDR, for: Key.rememberedHDR)
+        writeJSON(panelOverrides, previous: previous?.panelOverrides, for: Key.panelOverrides)
+        writeJSON(profiles, previous: previous?.profiles, for: Key.profiles)
+        writeJSON(topologies, previous: previous?.topologies, for: Key.topologies)
+        writeJSON(layouts, previous: previous?.layouts, for: Key.layouts)
+        writeSet(brightnessGroup, previous: previous?.brightnessGroup, for: Key.brightnessGroup)
+        writeSet(migratedHardwareIDs, previous: previous?.migratedHardwareIDs, for: Key.migratedHardwareIDs)
+    }
+
+    mutating func setRememberedMode(_ mode: ModeKey?, currentHDR: Bool?, for identity: String) {
+        remembered[identity] = mode
+        if mode != nil, let currentHDR { rememberedHDR[identity] = currentHDR }
+    }
+
+    func hdrChange(for identity: String, current: Bool?) -> Bool? {
+        guard let current, let saved = rememberedHDR[identity], saved != current else { return nil }
+        return saved
+    }
+
+    func canMigrateUUID(identity: String, name: String?) -> Bool {
+        identity.hasPrefix("hw-") && !migratedHardwareIDs.contains(identity)
+            && DisplayHistoryEntry.Screen.knownName(name) != nil
+    }
 
     func migrated(online: [OnlineDisplay], history: [DisplayHistoryEntry]) -> Self {
         rekeyingChangedSerials(online: online, history: history).migratingUUIDs(online: online, history: history)
@@ -23,9 +86,8 @@ struct DisplayIdentityMigration: Equatable {
     private func migratingUUIDs(online: [OnlineDisplay], history: [DisplayHistoryEntry]) -> Self {
         let byIdentity = Dictionary(grouping: online, by: \.identity)
         let eligible = online.filter {
-            $0.identity.hasPrefix("hw-") && !migratedHardwareIDs.contains($0.identity)
-                && byIdentity[$0.identity]?.count == 1
-                && DisplayHistoryEntry.Screen.knownName($0.name) != nil && !$0.modes.isEmpty
+            canMigrateUUID(identity: $0.identity, name: $0.name)
+                && byIdentity[$0.identity]?.count == 1 && !$0.modes.isEmpty
         }
         guard !eligible.isEmpty else { return self }
 
@@ -73,7 +135,10 @@ struct DisplayIdentityMigration: Equatable {
             return String(identity.dropLast(parts[3].count))
         }
 
-        var storedIDs = Set(remembered.keys).union(rememberedHDR.keys).union(brightnessGroup)
+        var storedIDs = Set(remembered.keys)
+            .union(rememberedHDR.keys)
+            .union(panelOverrides.keys)
+            .union(brightnessGroup)
         for profile in profiles { storedIDs.formUnion(profile.displayIDs) }
         for topology in topologies {
             storedIDs.formUnion(topology.identities)
@@ -116,6 +181,7 @@ struct DisplayIdentityMigration: Equatable {
         var updated = self
         updated.remembered = rekey(remembered)
         updated.rememberedHDR = rekey(rememberedHDR)
+        updated.panelOverrides = rekey(panelOverrides)
         updated.profiles = profiles.map { profile in
             var migrated = profile
             migrated.screens = profile.screens.map { screen in

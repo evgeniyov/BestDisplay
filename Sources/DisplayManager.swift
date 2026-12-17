@@ -92,10 +92,14 @@ final class DisplayManager {
     var message: String?
     private(set) var preview: DisplayPreview?
     private(set) var secondsLeft = 0
-    private var rememberedSettings = RememberedDisplaySettings()
-    var remembered: [String: ModeKey] { rememberedSettings.modes }
-    private var rememberedHDR: [String: Bool] { rememberedSettings.hdr }
-    private(set) var profiles: [DisplayProfile] = []
+    private(set) var panelOpenCount = 0
+    private var settings: StoredDisplaySettings
+    var remembered: [String: ModeKey] { settings.remembered }
+    var rememberedHDR: [String: Bool] { settings.rememberedHDR }
+    var profiles: [DisplayProfile] { settings.profiles }
+    private var protectedTopologies: [DisplayTopology] { settings.topologies }
+    private var rememberedLayouts: [DisplayLayout] { settings.layouts }
+    var brightnessGroup: Set<String> { settings.brightnessGroup }
     private(set) var history: [DisplayHistoryEntry] = []
     var monitorValues: [MonitorControl: ControlValue] = [:]
     var hasDDCBrightness = false
@@ -124,8 +128,6 @@ final class DisplayManager {
     private var failedProfileProtection: UUID?
     private(set) var isChangingTopology = false
     private var actualTopology: DisplayTopology?
-    private var protectedTopologies: [DisplayTopology] = []
-    private var rememberedLayouts: [DisplayLayout] = []
     private(set) var calibrations: [String: Calibration] = [:]
     @ObservationIgnored private var calibrationTables: [String: (base: TransferTables, applied: TransferTables)] = [:]
     private var reconnected = Set<CGDirectDisplayID>()
@@ -139,17 +141,7 @@ final class DisplayManager {
     private var hdrTuning: HDRTuning?
     private(set) var hdrModes: [CGDirectDisplayID: Bool] = [:]
     let storage: UserDefaults
-    private let rememberedKey = "preferredDisplayModes"
-    private let rememberedHDRKey = "preferredDisplayHDR"
-    private static let panelOverridesKey = "displayPanelSizeOverrides"
-    private var panelOverrides: [String: Dimensions]
-    private let profilesKey = "displayProfiles"
     private let historyKey = "displayHistory"
-    private let topologyKey = "protectedDisplayTopologies"
-    private let layoutsKey = "rememberedDisplayLayouts"
-    private let migratedHardwareIDsKey = "migratedDisplayHardwareIdentities"
-    let brightnessGroupKey = "brightnessGroup"
-    var brightnessGroup = Set<String>()
     private static let historyLimit = 100
     private static let virtualSerial: UInt32 = 0x4244_0001
     var monitorScanNumber = 0
@@ -203,46 +195,35 @@ final class DisplayManager {
 
     func forgetCurrentLayout() {
         guard canChangeDisplayConfiguration, let current = currentLayout else { return }
-        rememberedLayouts.removeAll { $0.identities == current.identities }
-        persist(rememberedLayouts, for: layoutsKey)
+        updateSettings { $0.layouts.removeAll { $0.identities == current.identities } }
         lastObservedLayout = current
     }
 
     private func rememberLayout(_ layout: DisplayLayout) {
         guard rememberedLayout(for: layout) != layout else { return }
-        rememberedLayouts.removeAll { $0.identities == layout.identities }
-        rememberedLayouts.append(layout)
-        persist(rememberedLayouts, for: layoutsKey)
+        updateSettings {
+            $0.layouts.removeAll { $0.identities == layout.identities }
+            $0.layouts.append(layout)
+        }
     }
 
     init(storage: UserDefaults = .standard) {
         self.storage = storage
-        panelOverrides = Self.storedPanelSizes(in: storage)
-        brightnessGroup = Set(storage.stringArray(forKey: brightnessGroupKey) ?? [])
-        if let data = storage.data(forKey: topologyKey),
-           let stored = try? JSONDecoder().decode([DisplayTopology].self, from: data) {
-            protectedTopologies = stored
-        }
-        if let data = storage.data(forKey: layoutsKey),
-           let stored = try? JSONDecoder().decode([DisplayLayout].self, from: data) {
-            rememberedLayouts = stored
-        }
-        if let encoded = storage.data(forKey: rememberedKey),
-           let stored = try? JSONDecoder().decode([String: ModeKey].self, from: encoded) {
-            rememberedSettings.modes = stored
-        }
-        if let encoded = storage.data(forKey: rememberedHDRKey),
-           let stored = try? JSONDecoder().decode([String: Bool].self, from: encoded) {
-            rememberedSettings.hdr = stored
-        }
-        if let encoded = storage.data(forKey: profilesKey),
-           let stored = try? JSONDecoder().decode([DisplayProfile].self, from: encoded) {
-            profiles = stored
-        }
+        settings = StoredDisplaySettings.load(from: storage)
         if let encoded = storage.data(forKey: historyKey),
            let stored = try? JSONDecoder().decode([DisplayHistoryEntry].self, from: encoded) {
             history = Array(stored.prefix(Self.historyLimit))
         }
+    }
+
+    func updateSettings(_ mutate: (inout StoredDisplaySettings) -> Void) {
+        let previous = settings
+        mutate(&settings)
+        settings.save(to: storage, replacing: previous)
+    }
+
+    func panelDidOpen() {
+        panelOpenCount &+= 1
     }
 
     func start() {
@@ -291,14 +272,24 @@ final class DisplayManager {
     func refresh() {
         let previousIdentity = selected?.identity
         let onlineIDs = onlineDisplayIDs()
-        screens = displays(among: onlineIDs, panelOverrides: panelOverrides)
+        screens = displays(among: onlineIDs, panelOverrides: settings.panelOverrides)
         refreshHDRModes()
         for display in screens {
             if let name = DisplayHistoryEntry.Screen.knownName(display.title) {
                 lastDisplayNames[display.identity] = name
             }
         }
+        let previousPanelOverrides = settings.panelOverrides
         migrateDisplaySettings(onlineIDs)
+        if settings.panelOverrides != previousPanelOverrides {
+            for index in screens.indices {
+                let display = screens[index]
+                screens[index].panelOverride = Display.resolvePanelOverride(
+                    settings.panelOverrides[display.identity],
+                    rotated: display.panelIsRotated, options: display.panelSizeOptions
+                )
+            }
+        }
         actualTopology = virtualID == nil ? DisplayTopology.read(among: screens) : nil
         if let actualTopology, actualTopology.orientations.isEmpty && actualTopology.identities.count < 2 {
             self.actualTopology = nil
@@ -324,57 +315,24 @@ final class DisplayManager {
     }
 
     private func migrateDisplaySettings(_ onlineIDs: [CGDirectDisplayID]) {
-        let migratedHardwareIDs = Set(storage.stringArray(forKey: migratedHardwareIDsKey) ?? [])
-        func canMigrate(_ display: Display) -> Bool {
-            display.identity.hasPrefix("hw-") && !migratedHardwareIDs.contains(display.identity)
-                && DisplayHistoryEntry.Screen.knownName(display.title) != nil
-        }
         let byID = Dictionary(uniqueKeysWithValues: screens.map { ($0.id, $0) })
         let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
         let online = onlineIDs.map { id in
             let display = byID[id]
             var modes = Set<ModeKey>()
             // The live model includes the current mode even before macOS can enumerate the catalog.
-            if let display, canMigrate(display),
+            if let display, settings.canMigrateUUID(identity: display.identity, name: display.title),
                let catalog = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode], !catalog.isEmpty {
                 modes = Set(catalog.filter { $0.isUsableForDesktopGUI() }.map(ModeKey.init))
                 modes.formUnion(display.modes.map(\.key))
             }
-            return DisplayIdentityMigration.OnlineDisplay(
+            return StoredDisplaySettings.OnlineDisplay(
                 identity: display?.identity ?? displayIdentity(id, among: onlineIDs) ?? "session-\(id)",
                 legacyUUID: legacyDisplayIdentity(id), name: display?.title, modes: modes)
         }
-        let stored = DisplayIdentityMigration(remembered: remembered, rememberedHDR: rememberedHDR, profiles: profiles,
-                                              topologies: protectedTopologies, layouts: rememberedLayouts,
-                                              brightnessGroup: brightnessGroup,
-                                              migratedHardwareIDs: migratedHardwareIDs)
-        let migrated = stored.migrated(online: online, history: history)
-        if migrated.remembered != remembered {
-            rememberedSettings.modes = migrated.remembered
-            persist(remembered, for: rememberedKey)
-        }
-        if migrated.rememberedHDR != rememberedHDR {
-            rememberedSettings.hdr = migrated.rememberedHDR
-            persist(rememberedHDR, for: rememberedHDRKey)
-        }
-        if migrated.profiles != profiles {
-            profiles = migrated.profiles
-            persist(profiles, for: profilesKey)
-        }
-        if migrated.topologies != protectedTopologies {
-            protectedTopologies = migrated.topologies
-            persist(protectedTopologies, for: topologyKey)
-        }
-        if migrated.layouts != rememberedLayouts {
-            rememberedLayouts = migrated.layouts
-            persist(rememberedLayouts, for: layoutsKey)
-        }
-        if migrated.brightnessGroup != brightnessGroup {
-            brightnessGroup = migrated.brightnessGroup
-            storage.set(brightnessGroup.sorted(), forKey: brightnessGroupKey)
-        }
-        if migrated.migratedHardwareIDs != stored.migratedHardwareIDs {
-            storage.set(migrated.migratedHardwareIDs.sorted(), forKey: migratedHardwareIDsKey)
+        let migrated = settings.migrated(online: online, history: history)
+        if migrated != settings {
+            updateSettings { $0 = migrated }
         }
     }
 
@@ -700,8 +658,8 @@ final class DisplayManager {
         }
         for display in screens where candidates.contains(display.identity)
             && rememberedHDR[display.identity] != nil && !failedHDRRestores.contains(display.identity) {
-            guard let desired = rememberedSettings.hdrChange(for: display.identity,
-                                                            current: DisplayHDRMode.status(for: display)) else { continue }
+            guard let desired = settings.hdrChange(for: display.identity,
+                                                   current: DisplayHDRMode.status(for: display)) else { continue }
             isChangingDisplaySettings = true
             let result: String
             do {
@@ -771,19 +729,14 @@ final class DisplayManager {
         if let data = try? JSONEncoder().encode(value) { storage.set(data, forKey: key) }
     }
 
-    static func storedPanelSizes(in storage: UserDefaults = .standard) -> [String: Dimensions] {
-        guard let data = storage.data(forKey: panelOverridesKey) else { return [:] }
-        return (try? JSONDecoder().decode([String: Dimensions].self, from: data)) ?? [:]
-    }
-
     func setPanelSize(_ size: Dimensions?, for identity: String) {
         guard let index = screens.firstIndex(where: { $0.identity == identity }),
               !screens[index].panelSizeOptions.isEmpty else { return }
         if let size, !screens[index].panelSizeOptions.contains(size) { return }
         screens[index].panelOverride = size
         guard !identity.hasPrefix("session-") else { return }
-        panelOverrides[identity] = size?.rotated(ifQuarterTurn: screens[index].panelIsRotated)
-        persist(panelOverrides, for: Self.panelOverridesKey)
+        let saved = size?.rotated(ifQuarterTurn: screens[index].panelIsRotated)
+        updateSettings { $0.panelOverrides[identity] = saved }
     }
 
     func saveProfile(named input: String) {
@@ -800,26 +753,25 @@ final class DisplayManager {
                                      automaticallyApplies: saved?.automaticallyApplies ?? true,
                                      protectsConfiguration: saved?.protectsConfiguration,
                                      screens: screens.sorted { $0.isMain && !$1.isMain }.map(DisplayProfile.Screen.init))
-        if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
-            profiles[index] = profile
-        } else {
-            profiles.append(profile)
+        updateSettings {
+            if let index = $0.profiles.firstIndex(where: { $0.id == profile.id }) {
+                $0.profiles[index] = profile
+            } else {
+                $0.profiles.append(profile)
+            }
         }
-        persist(profiles, for: profilesKey)
         message = "Профиль «\(name)» сохранён."
     }
 
     func setProfileAutomatic(_ id: UUID, enabled: Bool) {
         guard canChangeDisplayConfiguration, let index = profiles.firstIndex(where: { $0.id == id }) else { return }
-        profiles[index].automaticallyApplies = enabled
-        persist(profiles, for: profilesKey)
+        updateSettings { $0.profiles[index].automaticallyApplies = enabled }
     }
 
     func setProfileProtection(_ id: UUID, enabled: Bool) {
         guard canChangeDisplayConfiguration, let index = profiles.firstIndex(where: { $0.id == id }) else { return }
-        profiles[index].protectsConfiguration = enabled
+        updateSettings { $0.profiles[index].protectsConfiguration = enabled }
         if failedProfileProtection == id { failedProfileProtection = nil }
-        persist(profiles, for: profilesKey)
     }
 
     func setColorProfile(_ color: DisplayColor, for id: CGDirectDisplayID) {
@@ -889,11 +841,12 @@ final class DisplayManager {
     func setTopologyProtection(_ enabled: Bool) {
         guard canChangeDisplayConfiguration else { return }
         guard let actual = actualTopology else { return }
-        protectedTopologies.removeAll { $0.identities == actual.identities }
-        if enabled { protectedTopologies.append(actual) }
+        updateSettings {
+            $0.topologies.removeAll { $0.identities == actual.identities }
+            if enabled { $0.topologies.append(actual) }
+        }
         nextTopologyAttempt = 0
         topologyProtectionFailed = false
-        persist(protectedTopologies, for: topologyKey)
     }
 
     private func updateProtectedTopology() {
@@ -903,14 +856,13 @@ final class DisplayManager {
     private func updateProtectedProfile() {
         guard let matching = currentProfile, matching.protectsConfiguration == true,
               let index = profiles.firstIndex(where: { $0.id == matching.id }) else { return }
-        profiles[index].screens = screens.sorted { $0.isMain && !$1.isMain }.map(DisplayProfile.Screen.init)
-        persist(profiles, for: profilesKey)
+        let updatedScreens = screens.sorted { $0.isMain && !$1.isMain }.map(DisplayProfile.Screen.init)
+        updateSettings { $0.profiles[index].screens = updatedScreens }
     }
 
     func deleteProfile(_ id: UUID) {
         guard canChangeDisplayConfiguration else { return }
-        profiles.removeAll { $0.id == id }
-        persist(profiles, for: profilesKey)
+        updateSettings { $0.profiles.removeAll { $0.id == id } }
         message = "Профиль удалён."
     }
 
@@ -1077,8 +1029,14 @@ final class DisplayManager {
 
     private func rememberHDR(_ enabled: Bool, for identity: String) {
         guard !identity.hasPrefix("session-") else { return }
-        rememberedSettings.hdr[identity] = enabled
-        persist(rememberedHDR, for: rememberedHDRKey)
+        updateSettings { $0.rememberedHDR[identity] = enabled }
+    }
+
+    func forgetHDR(for identity: String) {
+        guard canChangeDisplayConfiguration else { return }
+        updateSettings { $0.rememberedHDR[identity] = nil }
+        failedHDRRestores.remove(identity)
+        message = "Сохранённый режим HDR удалён."
     }
 
     func select(_ id: CGDirectDisplayID) {
@@ -1452,9 +1410,7 @@ final class DisplayManager {
         guard let display = screens.first(where: { $0.identity == identity }) else { return }
         cancelVerification()
         let hdr = enabled ? DisplayHDRMode.status(for: display) : nil
-        rememberedSettings.setMode(enabled ? display.current.key : nil, currentHDR: hdr, for: identity)
-        persist(remembered, for: rememberedKey)
-        if hdr != nil { persist(rememberedHDR, for: rememberedHDRKey) }
+        updateSettings { $0.setRememberedMode(enabled ? display.current.key : nil, currentHDR: hdr, for: identity) }
         message = nil
         if enabled { persistActiveMode(of: display) }
     }

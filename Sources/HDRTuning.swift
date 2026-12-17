@@ -44,7 +44,8 @@ final class HDRTuning {
         var failure: Error?
         do {
             if !wasEnabled { try await DisplayHDRMode.set(true, on: display) }
-            originalBrightness = try await readBrightness(from: controls, target: target, preview: preview)
+            originalBrightness = try await readBrightness(from: controls, target: target, preview: preview,
+                                                          needsSettle: !wasEnabled)
             if var current = originalBrightness, keepChanges == nil {
                 requestedBrightness = current.value
                 confirmedBrightness = current.value
@@ -97,13 +98,14 @@ final class HDRTuning {
     }
 
     private func readBrightness(from controls: MonitorControls, target: MonitorTarget,
-                                preview: EDRPreview) async throws -> ControlValue? {
+                                preview: EDRPreview, needsSettle: Bool) async throws -> ControlValue? {
         // Allow the display and brightness backend to settle after switching HDR.
+        let firstRead = needsSettle ? 15 : 0
         for attempt in 0..<24 {
             if keepChanges != nil { return nil }
             try checkHDR(on: target)
             updatePattern(in: preview)
-            if attempt >= 15, let brightness = await controls.brightness(of: target) {
+            if attempt >= firstRead, let brightness = await controls.brightness(of: target) {
                 try checkHDR(on: target)
                 return brightness
             }

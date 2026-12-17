@@ -2,142 +2,58 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct DisplayExtrasView<MonitorControls: View, DimmingControls: View>: View {
+struct DisplayColorCard: View {
     let manager: DisplayManager
     let display: Display
-    @ViewBuilder let monitor: () -> MonitorControls
-    @ViewBuilder let dimming: () -> DimmingControls
-    @State private var options: HardwareOptions?
-    @State private var loadedOptions = false
-    @State private var busy = false
-    @State private var pending: PendingOption?
-    @State private var audio: SystemAudio?
-    @State private var volume = 0.0
     @State private var calibration = Calibration()
     @State private var showsCalibration = false
 
-    private struct PendingOption {
-        let choice: HardwareOptions.Choice
-        let feature: HardwareOptions.Feature
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            let external = !display.builtIn && !display.isVirtual
-            PanelCard(
-                title: external ? "Монитор" : "Яркость дисплея",
-                detail: external
-                    ? "Меняй настройки монитора по DDC. Поддержка зависит от модели и подключения."
-                    : "Меняй яркость дисплея средствами macOS."
-            ) {
-                monitor()
-                if !display.builtIn, display.location != nil {
-                    Divider()
-                    hardware.disabled(!manager.canChangeDisplayConfiguration)
+        if let color = display.color {
+            PanelCard(title: "Цвет и ICC", detail: "Выбери цветовой профиль или настрой цвет рабочего стола.") {
+                Text(color.title)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { colorButtons(showReset: color.customProfile != nil) }
+                    VStack(alignment: .leading, spacing: 8) { colorButtons(showReset: color.customProfile != nil) }
                 }
-            }
-            PanelCard(title: "Затемнение", detail: "Приглушает изображение, пока BestDisplay открыт.") {
-                dimming()
-            }
-            if let color = display.color {
-                PanelCard(title: "Цвет и ICC", detail: "Выбери цветовой профиль или настрой цвет рабочего стола.") {
-                    Text(color.title).font(.callout).foregroundStyle(.secondary)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { colorButtons(showReset: color.customProfile != nil) }
-                        VStack(alignment: .leading, spacing: 8) { colorButtons(showReset: color.customProfile != nil) }
-                    }
-                    if !display.isInMirrorSet {
-                        DisclosureGroup("Настроить цвет вручную", isExpanded: $showsCalibration) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                calibrationSlider("Контраст", value: $calibration.contrast, range: 0.75...1.3)
-                                calibrationSlider("Гамма", value: $calibration.gamma, range: 0.7...1.5)
-                                    .help("Меняй яркость полутонов. Нажми «Применить цвет», чтобы увидеть результат.")
-                                calibrationSlider("Красный", value: $calibration.red, range: 0.5...1)
-                                calibrationSlider("Зелёный", value: $calibration.green, range: 0.5...1)
-                                calibrationSlider("Синий", value: $calibration.blue, range: 0.5...1)
-                                ViewThatFits(in: .horizontal) {
-                                    HStack(spacing: 8) { calibrationButtons }
-                                    VStack(alignment: .leading, spacing: 8) { calibrationButtons }
-                                }
+                if !display.isInMirrorSet {
+                    DisclosureGroup("Настроить цвет вручную", isExpanded: $showsCalibration) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            calibrationSlider("Контраст", value: $calibration.contrast, range: 0.75...1.3)
+                            calibrationSlider("Гамма", value: $calibration.gamma, range: 0.7...1.5)
+                                .help("Меняй яркость полутонов. Нажми «Применить цвет», чтобы увидеть результат.")
+                            calibrationSlider("Красный", value: $calibration.red, range: 0.5...1)
+                            calibrationSlider("Зелёный", value: $calibration.green, range: 0.5...1)
+                            calibrationSlider("Синий", value: $calibration.blue, range: 0.5...1)
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 8) { calibrationButtons }
+                                VStack(alignment: .leading, spacing: 8) { calibrationButtons }
                             }
-                            .padding(.top, 8)
                         }
-                        .help("Измени контраст, яркость полутонов и баланс красного, зелёного и синего.")
+                        .padding(.top, 8)
                     }
+                    .help("Измени контраст, яркость полутонов и баланс красного, зелёного и синего.")
                 }
-                .disabled(!manager.canChangeDisplayConfiguration)
-            }
-            PanelCard(title: "HDR", detail: "Проверь, насколько яркие детали может показать дисплей.") {
-                DisplayHDRView(manager: manager, display: display)
             }
             .disabled(!manager.canChangeDisplayConfiguration)
-            PanelCard(title: "Звук", detail: "Меняй громкость выбранного в macOS аудиовыхода.") {
-                if let audio {
-                    Text(audio.name).font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        Slider(value: $volume, in: 0...1, step: 0.01, label: { Text("Громкость аудиовыхода") })
-                            .labelsHidden()
-                            .help("Выбери громкость и нажми «Применить громкость».")
-                        Text(volume.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit()
-                        Button("Применить громкость") { applyAudio(audio) }
-                            .disabled(abs(audio.value - volume) < 0.005)
-                    }
-                }
-                if #available(macOS 14.2, *) {
-                    if audio != nil { Divider() }
-                    softwareAudio
-                }
-                Divider()
-                HDMICECView()
+            .onAppear {
+                calibration = manager.calibrations[display.identity] ?? Calibration()
             }
-            .disabled(!manager.canChangeDisplayConfiguration)
-        }
-        .onAppear {
-            readAudio()
-            calibration = manager.calibrations[display.identity] ?? Calibration()
-        }
-        .onChange(of: display.color) {
-            calibration = manager.calibrations[display.identity] ?? Calibration()
-        }
-    }
-
-    private var softwareAudio: some View {
-        let control = manager.softwareVolume
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Программная громкость", systemImage: "waveform").font(.callout.weight(.semibold))
-                Spacer()
-                if control.waiting || control.active {
-                    Button("Выключить") { control.stop() }
-                        .help("Верни обычное управление громкостью.")
-                } else {
-                    Button("Включить") { control.start() }
-                        .help("Используй эту регулировку, если macOS не даёт менять громкость аудиовыхода.")
-                }
-            }
-            if let output = control.outputName {
-                Text(output).font(.caption).foregroundStyle(.secondary)
-            }
-            if control.active {
-                HStack {
-                    Slider(value: Binding(get: { control.level }, set: { control.setLevel($0) }),
-                           in: 0...1, step: 0.01, label: { Text("Программная громкость") }).labelsHidden()
-                        .help("Меняй громкость звука, который воспроизводит macOS.")
-                    Text(control.level.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit()
-                }
-            }
-            if let message = control.message {
-                Text(message).font(.caption).foregroundStyle(.secondary)
+            .onChange(of: display.color) {
+                calibration = manager.calibrations[display.identity] ?? Calibration()
             }
         }
     }
 
     private func calibrationSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
         HStack {
-            Text(title).frame(width: 76, alignment: .leading)
+            Text(title).frame(width: 72, alignment: .leading).font(.callout)
             Slider(value: value, in: range, step: 0.01, label: { Text(title) }).labelsHidden()
             Text(value.wrappedValue.formatted(.percent.precision(.fractionLength(0))))
-                .monospacedDigit().frame(width: 48, alignment: .trailing)
+                .font(.caption.monospacedDigit())
+                .frame(width: 44, alignment: .trailing)
         }
     }
 
@@ -153,6 +69,18 @@ struct DisplayExtrasView<MonitorControls: View, DimmingControls: View>: View {
         .disabled(manager.calibrations[display.identity] == nil)
         Button("Сохранить ICC…") { saveICC() }
             .help("Запиши текущие настройки цвета в файл ICC.")
+    }
+
+    @ViewBuilder
+    private func colorButtons(showReset: Bool) -> some View {
+        Button("Выбрать ICC…") { chooseICC() }
+            .help("Открой файл .icc или .icm с цветовым профилем для этого дисплея.")
+            .fixedSize(horizontal: true, vertical: false)
+        if showReset {
+            Button("Вернуть заводской профиль") { manager.setColorProfile(DisplayColor(customProfile: nil), for: display.id) }
+                .help("Убери выбранный файл ICC и верни профиль дисплея по умолчанию.")
+                .fixedSize(horizontal: true, vertical: false)
+        }
     }
 
     private func saveICC() {
@@ -172,28 +100,43 @@ struct DisplayExtrasView<MonitorControls: View, DimmingControls: View>: View {
         }
     }
 
-    @ViewBuilder
-    private func colorButtons(showReset: Bool) -> some View {
-        Button("Выбрать ICC…") { chooseICC() }
-            .help("Открой файл .icc или .icm с цветовым профилем для этого дисплея.")
-            .fixedSize(horizontal: true, vertical: false)
-        if showReset {
-            Button("Вернуть заводской профиль") { manager.setColorProfile(DisplayColor(customProfile: nil), for: display.id) }
-                .help("Убери выбранный файл ICC и верни профиль дисплея по умолчанию.")
-                .fixedSize(horizontal: true, vertical: false)
+    private func chooseICC() {
+        let dialog = NSOpenPanel()
+        dialog.prompt = "Применить"
+        dialog.allowedContentTypes = ["icc", "icm"].compactMap { UTType(filenameExtension: $0) }
+        dialog.canChooseDirectories = false
+        dialog.begin { response in
+            if response == .OK, let url = dialog.url {
+                manager.setColorProfile(DisplayColor(customProfile: url), for: display.id)
+            }
         }
     }
+}
 
-    private var hardware: some View {
-        VStack(alignment: .leading, spacing: 8) {
+struct DisplayHardwareOptionsCard: View {
+    let manager: DisplayManager
+    let display: Display
+    @State private var options: HardwareOptions?
+    @State private var loadedOptions = false
+    @State private var busy = false
+    @State private var pending: PendingOption?
+
+    private struct PendingOption {
+        let choice: HardwareOptions.Choice
+        let feature: HardwareOptions.Feature
+    }
+
+    var body: some View {
+        PanelCard(title: "Видеовход и питание", detail: "Команды DDC/CI для внешнего монитора «\(display.title)».") {
             HStack {
-                Text("Видеовход и питание").font(.callout.weight(.semibold))
-                Spacer()
                 Button("Прочитать входы и питание") { loadHardware() }
                     .help("Запроси через DDC список видеовходов и режимов питания монитора.")
                     .disabled(busy)
+                if busy {
+                    ProgressView().controlSize(.small)
+                        .accessibilityLabel("Обмен данными с монитором")
+                }
             }
-            if busy { ProgressView().controlSize(.small).accessibilityLabel("Обмен данными с монитором") }
             if loadedOptions, (options?.inputs.isEmpty ?? true) && (options?.powerModes.isEmpty ?? true) {
                 Text("Монитор не сообщил доступные видеовходы или режимы питания.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -231,6 +174,7 @@ struct DisplayExtrasView<MonitorControls: View, DimmingControls: View>: View {
                 }
             }
         }
+        .disabled(!manager.canChangeDisplayConfiguration)
     }
 
     private func loadHardware() {
@@ -254,30 +198,48 @@ struct DisplayExtrasView<MonitorControls: View, DimmingControls: View>: View {
             busy = false
         }
     }
+}
 
-    private func chooseICC() {
-        let dialog = NSOpenPanel()
-        dialog.prompt = "Применить"
-        dialog.allowedContentTypes = ["icc", "icm"].compactMap { UTType(filenameExtension: $0) }
-        dialog.canChooseDirectories = false
-        dialog.begin { response in
-            if response == .OK, let url = dialog.url {
-                manager.setColorProfile(DisplayColor(customProfile: url), for: display.id)
+struct DisplaySoftwareAudioCard: View {
+    let manager: DisplayManager
+
+    var body: some View {
+        if #available(macOS 14.2, *) {
+            let control = manager.softwareVolume
+            PanelCard(title: "Программная громкость", detail: "Регулировка звука через Core Audio, если macOS не управляет громкостью выхода.") {
+                HStack {
+                    if let output = control.outputName {
+                        Text(output).font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text(control.active ? "Активна" : "Выключена").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if control.waiting || control.active {
+                        Button("Выключить") { control.stop() }
+                            .help("Верни обычное управление громкостью.")
+                    } else {
+                        Button("Включить") { control.start() }
+                            .help("Используй эту регулировку, если macOS не даёт менять громкость аудиовыхода.")
+                    }
+                }
+                if control.active {
+                    HStack(spacing: 8) {
+                        CapsuleSlider(
+                            label: "Программная громкость",
+                            symbol: "waveform",
+                            value: control.level,
+                            liveCommit: true
+                        ) { control.setLevel($0) }
+                        Text(control.level.formatted(.percent.precision(.fractionLength(0))))
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 36, alignment: .trailing)
+                    }
+                }
+                if let message = control.message {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                }
             }
-        }
-    }
-
-    private func readAudio() {
-        audio = SystemAudio.current()
-        volume = audio?.value ?? 0
-    }
-
-    private func applyAudio(_ audio: SystemAudio) {
-        do {
-            try audio.set(volume)
-            readAudio()
-        } catch {
-            manager.message = error.localizedDescription
+            .disabled(!manager.canChangeDisplayConfiguration)
         }
     }
 }

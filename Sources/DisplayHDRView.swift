@@ -32,6 +32,18 @@ struct DisplayHDRView: View {
                         .disabled(busy || manager.isReadingMonitor || manager.isWritingMonitor || !manager.canChangeDisplayConfiguration)
                 }
             }
+            if let savedHDR = manager.rememberedHDR[display.identity] {
+                HStack(spacing: 8) {
+                    Text(savedHDR ? "Запомнено: HDR включён" : "Запомнено: HDR выключен")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Забыть HDR") { manager.forgetHDR(for: display.identity) }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .disabled(busy || !manager.canChangeDisplayConfiguration)
+                }
+            }
             if let presets, let active = presets.options.first(where: { $0.id == presets.active }) {
                 LabeledContent("Профиль XDR") {
                     Menu(active.name) {
@@ -46,6 +58,7 @@ struct DisplayHDRView: View {
             }
         }
         .onAppear(perform: refresh)
+        .onChange(of: manager.panelOpenCount, refresh)
         .onChange(of: display.current.key, refresh)
         .onChange(of: manager.canChangeDisplayConfiguration, refresh)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in

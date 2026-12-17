@@ -77,9 +77,10 @@ extension DisplayManager {
 
     func setBrightnessGroupMember(_ display: Display, enabled: Bool) {
         guard !display.isVirtual, !display.identity.hasPrefix("session-") else { return }
-        if enabled { brightnessGroup.insert(display.identity) }
-        else { brightnessGroup.remove(display.identity) }
-        storage.set(brightnessGroup.sorted(), forKey: brightnessGroupKey)
+        updateSettings {
+            if enabled { $0.brightnessGroup.insert(display.identity) }
+            else { $0.brightnessGroup.remove(display.identity) }
+        }
     }
 
     func syncBrightness(from id: CGDirectDisplayID) async {

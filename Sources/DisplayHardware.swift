@@ -54,6 +54,15 @@ struct Display: Identifiable {
     var panel: Dimensions? { panelOverride ?? detectedPanel.dimensions }
     var panelIsInferred: Bool { panelOverride == nil && detectedPanel.isInferred }
 
+    static func resolvePanelOverride(
+        _ saved: Dimensions?, rotated: Bool, options: [Dimensions]
+    ) -> Dimensions? {
+        saved.flatMap { dimensions in
+            let size = dimensions.rotated(ifQuarterTurn: rotated)
+            return options.contains(size) ? size : nil
+        }
+    }
+
     var category: String {
         if builtIn { return "Встроенный" }
         if location != nil { return "Внешний" }
@@ -187,10 +196,9 @@ func displays(
             nativeFlag: native, oneXModes: oneXModes, builtIn: builtIn
         )
         let panelSizeOptions = panelSizes(from: oneXModes, matching: native ?? current.key.desktop)
-        let panelOverride = panelOverrides[identity].flatMap { saved -> Dimensions? in
-            let size = saved.rotated(ifQuarterTurn: panelIsRotated)
-            return panelSizeOptions.contains(size) ? size : nil
-        }
+        let panelOverride = Display.resolvePanelOverride(
+            panelOverrides[identity], rotated: panelIsRotated, options: panelSizeOptions
+        )
         return Display(id: id, identity: identity, title: name, builtIn: builtIn,
                        isVirtual: info["kCGDisplayIsVirtualDevice"] as? Bool == true,
                        isInMirrorSet: CGDisplayIsInMirrorSet(id) != 0,

@@ -103,6 +103,7 @@ final class LivePreview: NSObject, NSWindowDelegate {
     private let errorHandler: (String) -> Void
     private let queue = DispatchQueue(label: "com.evgeniyov.bestdisplay.preview", qos: .userInitiated)
     private var stream: SCStream?
+    private var streamConfiguration: SCStreamConfiguration?
     private var frames: PreviewFrames?
     private var panel: NSWindow?
     /// The layer-backed view that shows frames; exists while the panel is open.
@@ -143,10 +144,11 @@ final class LivePreview: NSObject, NSWindowDelegate {
         let factor = min(1, 1120 / max(1, bounds.width), 800 / max(1, bounds.height))
         configuration.width = max(2, Int(bounds.width * factor))
         configuration.height = max(2, Int(bounds.height * factor))
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 24)
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         configuration.queueDepth = 3
         configuration.capturesAudio = false
         configuration.showsCursor = false
+        streamConfiguration = configuration
 
         let token = UUID()
         session = token
@@ -184,6 +186,7 @@ final class LivePreview: NSObject, NSWindowDelegate {
             self.stream = nil
             Task { try? await stream.stopCapture() }
         }
+        streamConfiguration = nil
         frames = nil
         panel?.orderOut(nil)
         panel = nil
@@ -210,9 +213,11 @@ final class LivePreview: NSObject, NSWindowDelegate {
         let lut = NSButton(title: "Выбрать LUT…", target: self, action: #selector(chooseLUT))
         lut.toolTip = "Примени таблицу цветов из файла .cube к окну просмотра."
         lutButton = lut
-        let fullScreen = NSButton(title: "Полноэкранный режим", target: self, action: #selector(toggleFullScreen))
+        let cursor = NSButton(checkboxWithTitle: "Курсор", target: self, action: #selector(toggleCursor(_:)))
+        cursor.toolTip = "Показывать курсор в окне просмотра."
+        let fullScreen = NSButton(title: "Полный экран", target: self, action: #selector(toggleFullScreen))
         fullScreen.toolTip = "Разверни окно просмотра на весь дисплей или верни прежний размер."
-        let bar = NSStackView(views: [NSTextField(labelWithString: "Резкость"), slider, lut, fullScreen])
+        let bar = NSStackView(views: [NSTextField(labelWithString: "Резкость"), slider, cursor, lut, fullScreen])
         bar.spacing = 8
         bar.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
         let image = NSView()
@@ -249,6 +254,12 @@ final class LivePreview: NSObject, NSWindowDelegate {
     }
 
     @objc private func toggleFullScreen() { panel?.toggleFullScreen(nil) }
+
+    @objc private func toggleCursor(_ sender: NSButton) {
+        guard let stream, let configuration = streamConfiguration else { return }
+        configuration.showsCursor = sender.state == .on
+        Task { try? await stream.updateConfiguration(configuration) }
+    }
 
     @objc private func chooseLUT() {
         guard let frames, let panel else { return }

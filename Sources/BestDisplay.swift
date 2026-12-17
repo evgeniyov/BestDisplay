@@ -118,7 +118,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private func showPanel() {
         manager.refresh()
         if panel == nil {
-            let newPanel = StatusPanel(contentRect: CGRect(x: 0, y: 0, width: 494, height: 616),
+            let newPanel = StatusPanel(contentRect: CGRect(x: 0, y: 0, width: 420, height: 544),
                                        styleMask: [.borderless], backing: .buffered, defer: false)
             newPanel.title = "BestDisplay"
             newPanel.isReleasedWhenClosed = false
@@ -126,7 +126,8 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             newPanel.hidesOnDeactivate = false
             newPanel.level = .floating
             newPanel.hasShadow = true
-            newPanel.backgroundColor = .windowBackgroundColor
+            newPanel.isOpaque = false
+            newPanel.backgroundColor = .clear
             newPanel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
             let hosting = NSHostingController(rootView: DisplayPanel(manager: manager, dismiss: { [weak self] in
                 self?.panel?.orderOut(nil)
@@ -134,10 +135,13 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 self?.livePreview.chooseSource()
             }))
             hosting.sizingOptions = []
+            hosting.view.wantsLayer = true
+            hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
             newPanel.contentViewController = hosting
             panel = newPanel
         }
         positionPanel(showing: true)
+        manager.panelDidOpen()
         NSApp.activate()
         panel?.makeKeyAndOrderFront(nil)
     }
@@ -157,7 +161,7 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         let selectedScreen = anchoredScreen ?? screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         guard let visible = selectedScreen?.visibleFrame else { return }
-        let size = CGSize(width: min(494, visible.width - 16), height: min(616, visible.height - 16))
+        let size = CGSize(width: min(420, visible.width - 16), height: min(544, visible.height - 16))
         let rightEdge = (anchoredScreen == nil ? nil : anchor?.maxX) ?? visible.maxX
         let x = min(visible.maxX - size.width - 8, max(visible.minX + 8, rightEdge - size.width))
         let y = visible.maxY - size.height - 8
@@ -189,7 +193,9 @@ private final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         if manager.isTuningHDR { manager.edrPreview.close() }
         guard manager.isChangingTopology || manager.isTuningHDR else { return .terminateNow }
         Task {
-            while manager.isTuningHDR { try? await Task.sleep(for: .milliseconds(100)) }
+            for _ in 0..<100 where manager.isTuningHDR {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
             for _ in 0..<50 where manager.isChangingTopology {
                 try? await Task.sleep(for: .milliseconds(100))
             }
